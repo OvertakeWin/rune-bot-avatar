@@ -1,10 +1,10 @@
 # rune-bot-avatar
 
-Native GPU rendering of layered [bot-avatar](https://github.com/Jaciezyt/bot-avatar) packs in Rune apps. Uses Rune's wgpu compositor; no webview or per-frame CPU pixel readback.
+Native GPU rendering of layered [bot-avatar](https://github.com/Jaciezyt/bot-avatar) packs in [Rune](https://github.com/anomalyco/rune) apps. Uses Rune's wgpu compositor; no webview or per-frame CPU pixel readback.
+
+[recording_20261210_162542.webm](https://github.com/user-attachments/assets/afb721f0-dbaf-4f36-985a-7f779d8ad9bd)
 
 ## Try it
-
-Bring a trusted bot-avatar v1 JSON pack you have permission to use. This repo ships no character art.
 
 ```sh
 BOT_AVATAR_PACK=/path/to/avatar.json cargo run --locked --example viewer
