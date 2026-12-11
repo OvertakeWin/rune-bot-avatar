@@ -6,11 +6,17 @@ Native GPU rendering of layered [bot-avatar](https://github.com/Jaciezyt/bot-ava
 
 ## Try it
 
+Run the native demo with [Nadeshiko](https://github.com/OvertakeWin/bot-avatar/blob/3f5149a836f51bbc7da816377abe06ce1c2ae97e/avatars/nadeshiko.json), the upstream demo character. Her art is for [non-commercial demonstration only](https://github.com/OvertakeWin/bot-avatar#license) and is downloaded separately. This repository does not bundle character art.
+
 ```sh
-BOT_AVATAR_PACK=/path/to/avatar.json cargo run --locked --example viewer
+demo_dir=$(mktemp -d)
+curl --fail --location \
+  https://raw.githubusercontent.com/OvertakeWin/bot-avatar/3f5149a836f51bbc7da816377abe06ce1c2ae97e/avatars/nadeshiko.json \
+  --output "$demo_dir/nadeshiko.json" &&
+  BOT_AVATAR_PACK="$demo_dir/nadeshiko.json" cargo run --locked --example viewer
 ```
 
-Move the pointer over the portrait to turn the head and eyes. Click to toggle a smile.
+Move the pointer over the portrait to see the springy head and eye tracking. Use **Neutral**, **Happy**, and **Angry** to switch expressions, or **Blink**, **Nod**, and **Shake** to play short actions. To try your own avatar, point `BOT_AVATAR_PACK` at another trusted v1 pack you have permission to use.
 
 ## Integrate
 
