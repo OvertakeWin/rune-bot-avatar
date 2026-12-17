@@ -57,7 +57,7 @@ fn sprite_rgb(e:vec4<f32>,right:bool)->vec3<f32>{let tint=select(p.v[30],p.v[31]
 fn eye_tex(t:vec2<f32>,right:bool)->vec4<f32>{let sample=textureSampleLevel(eyes,sample_linear,t,0.0);let e=vec4<f32>(sample.rgb*sample.a,sample.a);return select(vec4<f32>(p.v[25].rgb,1.0)*e.r,vec4<f32>(sprite_rgb(e,right),e.a),p.v[16].z>1.5);}
 fn arc(pos:vec2<f32>,sc:vec2<f32>,radius:f32,th:f32)->f32{let q=vec2<f32>(abs(pos.x),pos.y);return select(abs(length(q)-radius),length(q-sc*radius),sc.y*q.x>sc.x*q.y)-th;}
 fn formed_eye(t:vec2<f32>)->vec4<f32>{
- let right=t.x>0.5*(p.v[18].x+p.v[19].x);let g=select(p.v[18],p.v[19],right);let lid=p.v[20].x;let bend=p.v[20].y;let cut=p.v[20].z;let px=p.v[23].w;
+ let right=t.x>0.5*(p.v[18].x+p.v[19].x);let g=select(p.v[18],p.v[19],right);let lid=p.v[20].x;let bend=p.v[20].y;let cut=p.v[20].z;let px=max(length(dpdy(t)),0.000001);
  var e=vec4<f32>(0.0);
  if lid>0.04 {let ts=vec2<f32>(t.x,g.y+(t.y-g.y)/lid);e=eye_tex(ts,right);if cut>0.0{var n=(ts-g.xy)/g.zw;n.x*=select(1.0,-1.0,right);let k=0.75*cut;var d=(n.y-mix(-1.25,-0.5,cut)-k*n.x)*g.w*lid;d/=sqrt(1.0+k*k*pow(g.w*lid/g.z,2.0));e*=smoothstep(-0.6*px,0.6*px,d);}}
  let th=(1.0-smoothstep(0.1,0.5,lid))*max(mix(0.2,0.26,bend)*g.z,0.9*px);
