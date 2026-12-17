@@ -271,7 +271,7 @@ fn view(demo: &Demo, cx: &mut rune::Cx<Demo>) -> rune::El {
                         .font(TextStyle::new(14.0, 600.0))
                         .color(c(if selected { "#241B25" } else { "#F7E6EE" })),
                 )
-                .on_press_tx(move |demo: &mut Demo, tx| {
+                .on_press(move |demo: &mut Demo, tx: &mut rune::Tx| {
                     let pose = POSES.with(|poses| poses.borrow()[0]);
                     demo.expression = value;
                     demo.transition = Some((tx.clock(), [pose.lid, pose.bend, pose.cut]));
@@ -300,7 +300,7 @@ fn view(demo: &Demo, cx: &mut rune::Cx<Demo>) -> rune::El {
                         .font(TextStyle::new(14.0, 600.0))
                         .color(c("#F7E6EE")),
                 )
-                .on_press_tx(move |demo: &mut Demo, tx| {
+                .on_press(move |demo: &mut Demo, tx: &mut rune::Tx| {
                     if matches!(action, Action::Blink) {
                         if demo.blink.is_none() && demo.expression != Expression::Happy {
                             demo.blink = Some(tx.clock());

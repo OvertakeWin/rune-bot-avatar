@@ -26,11 +26,53 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rune::{Compositor, Frame, wgpu};
 use serde_json::Value;
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+};
 use wgpu::util::DeviceExt;
 
 /// Live poses in the same order as the packs passed to the compositor.
 pub type AvatarControls = Rc<RefCell<Vec<AvatarPose>>>;
+
+/// One compositor frame. Counts are per slot lookup, byte gauges cover all retained textures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvatarFrameStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    /// RGBA texels in the exact-pose cache.
+    pub cache_bytes: u64,
+    /// Includes cache, depth, layer and shell texels, excluding driver padding.
+    pub texture_bytes: u64,
+    /// CPU-side elapsed time preparing avatars and encoding their draws, excluding other UI work.
+    pub cpu_us: u64,
+}
+
+#[derive(Default)]
+struct Metrics {
+    enabled: Cell<bool>,
+    frame: Cell<Option<AvatarFrameStats>>,
+}
+
+/// UI-thread handle for one compositor. Collection starts disabled.
+#[derive(Clone)]
+pub struct AvatarMetrics(Rc<Metrics>);
+
+impl AvatarMetrics {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.0.enabled.set(enabled);
+        if !enabled {
+            self.0.frame.set(None);
+        }
+    }
+
+    /// Consume the latest sample once. Unread samples are replaced on the next render.
+    pub fn take_frame(&self) -> Option<AvatarFrameStats> {
+        self.0.frame.take()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AvatarPose {
@@ -420,6 +462,7 @@ pub struct AvatarCompositor {
     packs: Vec<Pack>,
     slots: HashMap<u32, usize>,
     controls: AvatarControls,
+    metrics: AvatarMetrics,
     gpu: Option<Gpu>,
     device_key: Option<rune::compose::DeviceKey>,
 }
@@ -449,9 +492,15 @@ impl AvatarCompositor {
             packs,
             slots: marks,
             controls,
+            metrics: AvatarMetrics(Rc::default()),
             gpu: None,
             device_key: None,
         })
+    }
+
+    /// Obtain before moving this compositor into the Rune app.
+    pub fn metrics(&self) -> AvatarMetrics {
+        self.metrics.clone()
     }
 }
 
@@ -476,10 +525,17 @@ struct AvatarGpu {
     layers: Vec<Layer>,
     pose: Option<AvatarPose>,
 }
+struct CachedPose {
+    pose: AvatarPose,
+    image: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
 struct Target {
     size: [u32; 2],
     depth: wgpu::TextureView,
-    frames: Vec<(AvatarPose, wgpu::TextureView)>,
+    uniform: wgpu::Buffer,
+    last_quad: Option<[f32; 8]>,
+    frames: Vec<CachedPose>,
     current: usize,
     next: usize,
 }
@@ -487,8 +543,14 @@ struct Target {
 impl Target {
     // Cache exact poses, not quantized gaze or facial expressions. Reuse
     // textures on eviction, and share one transient depth buffer per slot.
-    fn select(&mut self, device: &wgpu::Device, pose: AvatarPose) -> bool {
-        if let Some(i) = self.frames.iter().position(|(cached, _)| *cached == pose) {
+    fn select(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        pose: AvatarPose,
+    ) -> bool {
+        if let Some(i) = self.frames.iter().position(|cached| cached.pose == pose) {
             self.current = i;
             return true;
         }
@@ -499,7 +561,7 @@ impl Target {
         self.current = self.next;
         self.next = (self.next + 1) % capacity;
         if self.current == self.frames.len() {
-            let output = texture(
+            let image = texture(
                 device,
                 "avatar offscreen",
                 w,
@@ -508,21 +570,43 @@ impl Target {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             )
             .create_view(&Default::default());
-            self.frames.push((pose, output));
+            // The explicit layout is common to every destination format.
+            // All poses of this slot read the same placement and opacity.
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("avatar slot texture"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&image),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            self.frames.push(CachedPose { pose, image, group });
         } else {
-            self.frames[self.current].0 = pose;
+            self.frames[self.current].pose = pose;
         }
         false
     }
 }
 struct Gpu {
     avatars: Vec<AvatarGpu>,
+    layer_bytes: u64,
     targets: HashMap<u32, Target>,
     draw: wgpu::RenderPipeline,
     no_depth: wgpu::RenderPipeline,
     depth_only: wgpu::RenderPipeline,
+    quad_bindings: wgpu::BindGroupLayout,
+    quad_layout: wgpu::PipelineLayout,
     quads: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    quad_groups: HashMap<(u32, wgpu::TextureFormat, usize), Layer>,
     sampler: wgpu::Sampler,
 }
 
@@ -646,6 +730,47 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, image: &Raster) -> wgpu::T
     );
     tex.create_view(&Default::default())
 }
+const UNIFORM: wgpu::BindingType = wgpu::BindingType::Buffer {
+    ty: wgpu::BufferBindingType::Uniform,
+    has_dynamic_offset: false,
+    min_binding_size: None,
+};
+const TEXTURE: wgpu::BindingType = wgpu::BindingType::Texture {
+    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+    view_dimension: wgpu::TextureViewDimension::D2,
+    multisampled: false,
+};
+const SAMPLER: wgpu::BindingType = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+
+// Rune's native pipelines require explicit layouts. Both shaders share binding 0
+// across vertex and fragment stages. Only the fragment stage samples textures.
+fn shader_layout<const N: usize>(
+    device: &wgpu::Device,
+    label: &str,
+    types: [wgpu::BindingType; N],
+) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let entries: [_; N] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+        binding: i as u32,
+        visibility: if i == 0 {
+            wgpu::ShaderStages::VERTEX_FRAGMENT
+        } else {
+            wgpu::ShaderStages::FRAGMENT
+        },
+        ty: types[i],
+        count: None,
+    });
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
+    (group, layout)
+}
+
 fn pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
@@ -708,63 +833,13 @@ impl Gpu {
             label: Some("bot-avatar native"),
             source: wgpu::ShaderSource::Wgsl(include_str!("avatar.wgsl").into()),
         });
-        let entries = [
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ];
-        let groups = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("avatar textures and pose"),
-            entries: &entries,
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&groups)],
-            immediate_size: 0,
-        });
+        let (groups, layout) = shader_layout(
+            device,
+            "avatar textures and pose",
+            [UNIFORM, TEXTURE, TEXTURE, SAMPLER, TEXTURE],
+        );
+        let (quad_bindings, quad_layout) =
+            shader_layout(device, "avatar slot", [UNIFORM, TEXTURE, SAMPLER]);
         let draw = pipeline(device, &shader, &layout, true, false);
         let depth_only = pipeline(device, &shader, &layout, true, true);
         let no_depth = pipeline(device, &shader, &layout, false, false);
@@ -773,15 +848,16 @@ impl Gpu {
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let mut layer_bytes = 0;
+        let mut upload_layer = |image: &Raster| {
+            layer_bytes += image.bytes.len() as u64;
+            upload(device, queue, image)
+        };
         let avatars = packs
             .iter()
             .map(|pack| {
-                let images: Vec<_> = pack
-                    .images
-                    .iter()
-                    .map(|img| upload(device, queue, img))
-                    .collect();
-                let shell = upload(device, queue, &shell_map(pack));
+                let images: Vec<_> = pack.images.iter().map(&mut upload_layer).collect();
+                let shell = upload_layer(&shell_map(pack));
                 // Independent uniforms per pass: queue writes never overwrite a previous layer's pose.
                 let layers = (0..5)
                     .map(|index| {
@@ -836,12 +912,14 @@ impl Gpu {
             .collect();
         Self {
             avatars,
+            layer_bytes,
             targets: HashMap::new(),
             draw,
             no_depth,
             depth_only,
+            quad_bindings,
+            quad_layout,
             quads: HashMap::new(),
-            quad_groups: HashMap::new(),
             sampler,
         }
     }
@@ -1038,6 +1116,40 @@ fn draw_mesh<'a>(
     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint16);
     pass.draw_indexed(0..mesh.count, 0, 0..1);
 }
+impl AvatarGpu {
+    fn update_pose(
+        &mut self,
+        pack: &Pack,
+        pose: AvatarPose,
+        mut write: impl FnMut(&wgpu::Buffer, &[u8]),
+    ) {
+        if self.pose != Some(pose) {
+            self.pose = Some(pose);
+            // The 512-point silhouette, rotations and eyes are identical for
+            // every layer of this pose. Only the depth and layer flags vary.
+            let mut u = params(pack, pose);
+            let eye_mode = if pack.rig["eyes"]["mode"] == "sprite" {
+                2.0
+            } else {
+                1.0
+            };
+            for (i, layer) in self.layers.iter().enumerate() {
+                u[7][0] = match i {
+                    1 => u[8][2],
+                    4 => num(&pack.rig["hairDepth"], 0.05),
+                    _ => 0.0,
+                };
+                u[7][1] = f32::from(i == 4);
+                u[7][2] = f32::from(i == 0);
+                u[16][2] = if matches!(i, 2 | 3) { eye_mode } else { 0.0 };
+                u[16][3] = if i == 2 { 0.5 } else { 0.002 };
+                let bytes = u.map(|row| row.map(f32::to_ne_bytes));
+                write(&layer.uniform, bytes.as_flattened().as_flattened());
+            }
+        }
+    }
+}
+
 impl Gpu {
     // Effect rectangles are already in device pixels. The same pack may be
     // drawn at different sizes; only meshes and pose uniforms are shared.
@@ -1055,12 +1167,19 @@ impl Gpu {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         )
         .create_view(&Default::default());
-        self.quad_groups.retain(|(slot, ..), _| *slot != mark);
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("avatar slot rect"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         self.targets.insert(
             mark,
             Target {
                 size,
                 depth,
+                uniform,
+                last_quad: None,
                 frames: Vec::new(),
                 current: 0,
                 next: 0,
@@ -1068,46 +1187,15 @@ impl Gpu {
         );
     }
 
-    fn render_avatar(
-        &mut self,
-        mark: u32,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        index: usize,
-        pack: &Pack,
-        pose: AvatarPose,
-    ) {
+    fn render_avatar(&self, mark: u32, encoder: &mut wgpu::CommandEncoder, index: usize) {
         let target = &self.targets[&mark];
-        let avatar = &mut self.avatars[index];
-        if avatar.pose != Some(pose) {
-            avatar.pose = Some(pose);
-            // The 512-point silhouette, rotations and eyes are identical for
-            // every layer of this pose. Only the depth and layer flags vary.
-            let mut u = params(pack, pose);
-            let eye_mode = if pack.rig["eyes"]["mode"] == "sprite" {
-                2.0
-            } else {
-                1.0
-            };
-            for (i, layer) in avatar.layers.iter().enumerate() {
-                u[7][0] = match i {
-                    1 => u[8][2],
-                    4 => num(&pack.rig["hairDepth"], 0.05),
-                    _ => 0.0,
-                };
-                u[7][1] = f32::from(i == 4);
-                u[7][2] = f32::from(i == 0);
-                u[16][2] = if matches!(i, 2 | 3) { eye_mode } else { 0.0 };
-                u[16][3] = if i == 2 { 0.5 } else { 0.002 };
-                queue.write_buffer(&layer.uniform, 0, &fbytes(u.as_flattened()));
-            }
-        }
+        let avatar = &self.avatars[index];
         // Separate depth scopes mirror upstream: shell, back layer, face occlusion, then hair.
         for stage in 0..2 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("avatar native relief"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.frames[target.current].1,
+                    view: &target.frames[target.current].image,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1149,82 +1237,56 @@ impl Gpu {
             }
         }
     }
-    fn ensure_quad(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, mark: u32) {
-        let pipeline = self.quads.entry(format).or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("avatar in Rune slot"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("avatar_quad.wgsl").into()),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("avatar slot"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
-        let target = &self.targets[&mark];
-        self.quad_groups
-            .entry((mark, format, target.current))
-            .or_insert_with(|| {
-                let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("avatar slot rect"),
-                    size: 32,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("avatar slot texture"),
-                    layout: &pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &target.frames[target.current].1,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                    ],
-                });
-                Layer { uniform, group }
-            });
-    }
+}
+
+fn quad_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("avatar in Rune slot"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("avatar_quad.wgsl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("avatar slot"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl<S: 'static> Compositor<S> for AvatarCompositor {
     fn release_gpu(&mut self) {
         self.gpu = None;
         self.device_key = None;
+        self.metrics.0.frame.set(None);
     }
     fn render(&mut self, f: &mut Frame<'_, S>) {
+        let started = self.metrics.0.enabled.get().then(rune::time::now);
+        let mut stats = started.map(|_| AvatarFrameStats::default());
         if self.device_key != Some(f.device_key()) {
             self.gpu = Some(Gpu::new(f.device, f.queue, &self.packs));
             self.device_key = Some(f.device_key());
@@ -1241,35 +1303,37 @@ impl<S: 'static> Compositor<S> for AvatarCompositor {
             let Some(&pose) = poses.get(i) else { continue };
             let size = [slot.rect[2], slot.rect[3]].map(|v| (v.round() as u32).clamp(1, limit));
             gpu.size_target(f.device, slot.mark, size);
-            if gpu
+            let hit = gpu
                 .targets
                 .get_mut(&slot.mark)
                 .expect("sized avatar slot")
-                .select(f.device, pose)
-            {
+                .select(f.device, &gpu.quad_bindings, &gpu.sampler, pose);
+            if let Some(stats) = &mut stats {
+                stats.cache_hits += u64::from(hit);
+                stats.cache_misses += u64::from(!hit);
+            }
+            if hit {
                 continue;
             }
-            gpu.render_avatar(slot.mark, f.queue, f.encoder, i, &self.packs[i], pose);
+            // Stage updates in the current encoder. Direct writes on native
+            // Vulkan otherwise submit a separate command buffer per layer.
+            gpu.avatars[i].update_pose(&self.packs[i], pose, |buffer, data| {
+                f.ui.write_buffer(f.device, f.queue, f.encoder, buffer, 0, data);
+            });
+            gpu.render_avatar(slot.mark, f.encoder, i);
         }
+        let mut elapsed = started.map(|t| t.elapsed()).unwrap_or_default();
         let clear = f.rt.clear_color();
-        f.ui.prepare(
-            f.device,
-            f.queue,
-            &mut f.rt.text.atlas,
-            &f.rt.instances,
-            f.size,
-        );
+        f.prepare_ui();
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if !gpu.targets.contains_key(&site.mark) {
-                return;
-            }
-            gpu.ensure_quad(f.device, site.format, site.mark);
-            let Some(layer) =
-                gpu.quad_groups
-                    .get(&(site.mark, site.format, gpu.targets[&site.mark].current))
-            else {
+            let Some(target) = gpu.targets.get_mut(&site.mark) else {
                 return;
             };
+            let quad_started = started.map(|_| rune::time::now());
+            let pipeline = gpu
+                .quads
+                .entry(site.format)
+                .or_insert_with(|| quad_pipeline(f.device, &gpu.quad_layout, site.format));
             let rect = site.instance.rect;
             // Pixel-align the output quad so a fractional layout origin
             // doesn't bilinearly filter the native-resolution face again.
@@ -1283,10 +1347,32 @@ impl<S: 'static> Compositor<S> for AvatarCompositor {
                 f32::from(site.srgb_blend),
                 site.opacity,
             ];
-            f.queue.write_buffer(&layer.uniform, 0, &fbytes(&uniform));
-            pass.set_pipeline(&gpu.quads[&site.format]);
-            pass.set_bind_group(0, &layer.group, &[]);
+            if target.last_quad != Some(uniform) {
+                f.queue.write_buffer(
+                    &target.uniform,
+                    0,
+                    uniform.map(f32::to_ne_bytes).as_flattened(),
+                );
+                target.last_quad = Some(uniform);
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &target.frames[target.current].group, &[]);
             pass.draw(0..4, 0..1);
+            if let Some(t) = quad_started {
+                elapsed += t.elapsed();
+            }
         });
+        if let Some(mut stats) = stats {
+            stats.cpu_us = elapsed.as_micros() as u64;
+            stats.texture_bytes = gpu.layer_bytes;
+            for target in gpu.targets.values() {
+                let [w, h] = target.size;
+                let bytes = u64::from(w) * u64::from(h) * 4;
+                stats.cache_bytes += bytes * target.frames.len() as u64;
+                stats.texture_bytes += bytes; // One Depth32Float texture per slot.
+            }
+            stats.texture_bytes += stats.cache_bytes;
+            self.metrics.0.frame.set(Some(stats));
+        }
     }
 }

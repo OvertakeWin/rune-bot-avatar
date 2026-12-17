@@ -8,20 +8,9 @@ description = "Native GPU rendering of layered bot-avatar packs in Rune applicat
 publish = false
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "044d71e53e0b7ff075d46f36f97fd0e36a8cfa8c" }
 base64 = "0.22"
 serde_json = "1"
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "bcb26bc50e446a44666663c313ee8c097cc52dca" }
 
 [profile.dev]
 debug = 0

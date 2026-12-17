@@ -25,7 +25,7 @@ Move the pointer over the portrait to see the springy head and eye tracking. Use
 3. Put `.effect(mark)` on a square Rune element. Use a unique nonzero mark for each visible slot, even if two slots show the same pack.
 4. Update poses on the UI thread and invalidate the effect when a pose changes (for example, pass a changing revision in `.effect_data(...)`). Your app owns timing, pointer following, and reaction policy.
 
-Use the same Rune git revision as this crate and apply the Rune `[patch.crates-io]` entries from this manifest in your app's workspace root. Cargo does not inherit patches from dependencies. This is a git dependency, not a crates.io release.
+Use the same Rune git revision as this crate. This revision requires no `[patch.crates-io]` entries. This is a git dependency, not a crates.io release.
 
 ## Scope
 
